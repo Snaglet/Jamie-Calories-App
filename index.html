@@ -99,7 +99,7 @@ const { useState, useEffect, useRef, useCallback } = React;
 // Bumped on every delivered build so a stale cached copy (very common with
 // "Add to Home Screen" / re-opened local files) is instantly identifiable —
 // visible in Settings and as a small footer on the home screen.
-const APP_BUILD = "2026.11.10-gpt-6.3-astra-1";
+const APP_BUILD = "2026.12.20-weight-target-row-1";
 /* ─── Storage tuning ────────────────────────────────────────────────────────
    Meal photos live in localStorage (~5MB cap) and age out. Progress photos
    live in IndexedDB, which has far more room and no retention limit — body
@@ -238,6 +238,11 @@ const loadKey = () => ls.get("jct:apikey") || "";
 const saveKey = k => ls.set("jct:apikey", k);
 const loadWeights = () => { try { return JSON.parse(ls.get("jct:weights") || "[]"); } catch { return []; } };
 const saveWeights = w => ls.set("jct:weights", JSON.stringify(w));
+// Target weight — a single per-device goal the user sets themselves in
+// Settings (never inferred or hardcoded). Absent/invalid reads back as
+// null, which every reader below must handle on its own.
+const loadTargetWeight = () => { const v = parseFloat(ls.get("jct:targetweight")); return isNaN(v) ? null : v; };
+const saveTargetWeight = v => ls.set("jct:targetweight", String(v));
 // Body measurements — same shape and storage pattern as weight (one entry
 // per date, one decimal, never auto-deleted by the retention/cutoff rules),
 // just keyed per measurement type so adding another one later is a one-line
@@ -912,7 +917,24 @@ function MealCard({meal,onTap,onDelete}) {
      tap right when it opens — calling it automatically after any delay gets
      silently blocked by the browser, which is what was sending Photo back
      to the home screen instead of opening the camera. */
-function BeforeFlash({photos,onDone,onAction,actionLabel,holdMs=2000}) {
+// Current weight vs. target weight, labeled, meant to sit directly beneath
+// a photo (the before-flash, or a saved progress photo). Both values come
+// from the caller — never hardcoded here — and each falls back to "—"
+// independently, so a missing weight log or an unset target never blocks
+// the other from showing.
+function WeightTargetRow({weight,target}) {
+  return <div style={{display:"flex",gap:32,justifyContent:"center"}}>
+    <div style={{textAlign:"center"}}>
+      <p style={{fontSize:10,fontWeight:400,color:C.dim,textTransform:"uppercase",letterSpacing:"1px",marginBottom:4}}>Current weight</p>
+      <p style={{fontSize:22,fontWeight:200,color:C.text,letterSpacing:"-0.5px"}}>{weight!=null?`${weight} lbs`:"—"}</p>
+    </div>
+    <div style={{textAlign:"center"}}>
+      <p style={{fontSize:10,fontWeight:400,color:C.dim,textTransform:"uppercase",letterSpacing:"1px",marginBottom:4}}>Target weight</p>
+      <p style={{fontSize:22,fontWeight:200,color:C.accent,letterSpacing:"-0.5px"}}>{target!=null?`${target} lbs`:"—"}</p>
+    </div>
+  </div>;
+}
+function BeforeFlash({photos,onDone,onAction,actionLabel,holdMs=2000,weight,target}) {
   const [visible,setVisible]=useState(false);
   const [showAction,setShowAction]=useState(false);
   useEffect(()=>{
@@ -937,6 +959,7 @@ function BeforeFlash({photos,onDone,onAction,actionLabel,holdMs=2000}) {
     <div style={{display:"flex",gap:14,alignItems:"center",justifyContent:"center"}}>
       {list.map((b64,i)=><img key={i} src={`data:image/jpeg;base64,${b64}`} style={{...imgSize,borderRadius:18,objectFit:"cover",boxShadow:"0 8px 40px rgba(0,0,0,0.5)"}} alt=""/>)}
     </div>
+    <WeightTargetRow weight={weight} target={target}/>
     {onAction&&<button
       style={{background:C.accent,border:"none",borderRadius:14,color:C.bg,fontSize:15,fontWeight:500,padding:"14px 30px",opacity:showAction?1:0,pointerEvents:showAction?"auto":"none",transition:"opacity 0.25s ease"}}
       onClick={()=>{ onAction(); onDone(); }}>{actionLabel||"Continue →"}</button>}
@@ -1041,7 +1064,21 @@ function SettingsScreen({apiKey,onSave,onClear,onBack,goal,onDeleteBefore}) {
   const [confirmingDelete,setConfirmingDelete]=useState(false);
   const [deleteResult,setDeleteResult]=useState(null);
   const [exportMsg,setExportMsg]=useState("");
+  const [targetWeightVal,setTargetWeightVal]=useState(()=>{
+    const t=loadTargetWeight(); return t!=null?String(t):"";
+  });
+  const [targetWeightSaved,setTargetWeightSaved]=useState(false);
   const masked = apiKey ? `${apiKey.slice(0,14)}...${apiKey.slice(-4)}` : null;
+  // Only commits a valid positive number — an empty or unparseable field is
+  // left as whatever was last saved (or still unset), never overwritten
+  // with a hardcoded fallback.
+  const commitTargetWeight = () => {
+    const n = parseFloat(targetWeightVal);
+    if (isNaN(n) || n<=0) { setTargetWeightVal(()=>{ const t=loadTargetWeight(); return t!=null?String(t):""; }); return; }
+    const v = Math.round(n*10)/10;
+    saveTargetWeight(v); setTargetWeightVal(String(v));
+    setTargetWeightSaved(true); setTimeout(()=>setTargetWeightSaved(false), 2000);
+  };
   const exportAll = () => {
     const csv = buildHistoryCsv();
     const ok = downloadTextFile(`just-calories-export-${fmtKey(new Date())}.csv`, "text/csv;charset=utf-8", csv);
@@ -1117,6 +1154,19 @@ function SettingsScreen({apiKey,onSave,onClear,onBack,goal,onDeleteBefore}) {
         )}
       </div>
       <div style={{background:C.surface,borderRadius:18,border:`1px solid ${C.border}`,padding:"18px"}}>
+        <p style={{fontSize:14,fontWeight:500,color:C.text,marginBottom:6}}>Target weight</p>
+        <p style={{fontSize:12,fontWeight:300,color:C.sub,lineHeight:1.6,marginBottom:14}}>Shown alongside your current weight before you log a meal or take a progress photo. Stored only on this device.</p>
+        <div style={{display:"flex",alignItems:"center",gap:8}}>
+          <input type="number" inputMode="decimal" step="0.1" placeholder="Not set" value={targetWeightVal}
+            onChange={e=>{setTargetWeightVal(e.target.value);setTargetWeightSaved(false);}}
+            onBlur={commitTargetWeight}
+            onKeyDown={e=>e.key==="Enter"&&commitTargetWeight()}
+            style={{flex:1,background:C.hover,border:`1px solid ${C.border}`,borderRadius:12,color:C.text,fontSize:15,padding:"12px 14px",outline:"none",fontFamily:"'Inter',sans-serif"}}/>
+          <span style={{fontSize:12,color:C.dim}}>lbs</span>
+        </div>
+        {targetWeightSaved&&<p style={{fontSize:12,color:C.accent,fontWeight:500,marginTop:10}}>✓ Target weight saved</p>}
+      </div>
+      <div style={{background:C.surface,borderRadius:18,border:`1px solid ${C.border}`,padding:"18px"}}>
         <p style={{fontSize:14,fontWeight:500,color:C.text,marginBottom:8}}>Photos & storage</p>
         <p style={{fontSize:12,fontWeight:300,color:C.sub,lineHeight:1.7}}>Meal photos aren't saved — meals are shown with an emoji instead, to keep this app from running out of space. Any older meal photos saved before this change still get cleared automatically after {PHOTO_RETENTION_DAYS} days. Full meal entries (calories, ingredients) are automatically cleared after {MEAL_RETENTION_DAYS} days so the app never runs out of space. Progress photos are stored separately at {PROGRESS_MAX_PX}px and never expire. Nothing leaves your phone except the image sent for analysis.</p>
       </div>
@@ -1184,6 +1234,7 @@ function HomeScreen({onOpenCamera,onOpenDescribe,onOpenLibrary,onSelectMeal,onAd
   const [editGoal,setEditGoal]=useState(false);
   const [goalVal,setGoalVal]=useState(String(baseGoal));
   const [weightLog,setWeightLog]=useState(()=>loadWeights());
+  const [targetWeight]=useState(()=>loadTargetWeight());
   const [editWeight,setEditWeight]=useState(false);
   const [weightVal,setWeightVal]=useState("");
   const [measureLog,setMeasureLog]=useState(()=>({waist:loadMeasurements("waist"), chest:loadMeasurements("chest")}));
@@ -1440,8 +1491,8 @@ function HomeScreen({onOpenCamera,onOpenDescribe,onOpenLibrary,onSelectMeal,onAd
     {showPhotoPrompt&&<FirstRunPhotoPrompt
       onAddPhoto={()=>{markSeenPhotoPrompt();setShowPhotoPrompt(false);onOpenProgress();}}
       onDismiss={()=>{markSeenPhotoPrompt();setShowPhotoPrompt(false);}}/>}
-    {flashPhotos&&flashMode==='auto'&&<BeforeFlash photos={flashPhotos} onDone={()=>{const fn=pendingActionRef.current;pendingActionRef.current=null;setFlashPhotos(null);setFlashMode(null);fn&&fn();}}/>}
-    {flashPhotos&&flashMode==='manual'&&<BeforeFlash photos={flashPhotos} actionLabel="Take food photo →"
+    {flashPhotos&&flashMode==='auto'&&<BeforeFlash photos={flashPhotos} weight={latestW>0?latestW:null} target={targetWeight} onDone={()=>{const fn=pendingActionRef.current;pendingActionRef.current=null;setFlashPhotos(null);setFlashMode(null);fn&&fn();}}/>}
+    {flashPhotos&&flashMode==='manual'&&<BeforeFlash photos={flashPhotos} weight={latestW>0?latestW:null} target={targetWeight} actionLabel="Take food photo →"
       onAction={()=>{const fn=pendingActionRef.current;pendingActionRef.current=null;fn&&fn();}}
       onDone={()=>{setFlashPhotos(null);setFlashMode(null);}}/>}
     {/* Docked action bar — fixed to the viewport so it stays under your thumb
@@ -2272,6 +2323,8 @@ function ProgressScreen({onBack}) {
   const [confirmDel,setConfirmDel]=useState(null);
   const fileRef=useRef();
   const weights=useRef(loadWeights()).current;
+  const targetWeight=useRef(loadTargetWeight()).current;
+  const latestWeight = weights.length ? weights[weights.length-1].value : null;
   const refresh = async () => {
     const all = await progressAll();
     setPhotos(all);
@@ -2392,6 +2445,7 @@ function ProgressScreen({onBack}) {
         <Pane photo={a} slot="a" label="Before"/>
         <Pane photo={b} slot="b" label="After"/>
       </div>
+      <div style={{marginBottom:18}}><WeightTargetRow weight={latestWeight} target={targetWeight}/></div>
       <p style={{fontSize:11,fontWeight:300,color:C.dim,marginBottom:10}}>
         Tap a pane to select it, then pick a photo below. Long-press (or right-click) a photo to delete it.
       </p>
